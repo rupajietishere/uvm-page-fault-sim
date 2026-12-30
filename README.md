@@ -1,4 +1,4 @@
-# uvm-sim
+# uvm-page-fault-sim
 
 **How to run a 32 MB GPU task inside an 8 MB GPU memory without crashing.**
 
@@ -10,7 +10,7 @@ Imagine you have a **small desk (8 MB GPU memory)**, and you need to read a **bi
 
 If you try to put the whole 32 MB book onto the small 8 MB desk at once, everything falls off and the program crashes (**Out-Of-Memory error**).
 
-**`uvm-sim` solves this smartly:**
+**`uvm-page-fault-sim` solves this smartly:**
 1. It brings **only one small page (4 KB)** from the bookshelf to the desk right when the GPU asks for it.
 2. When the 8 MB desk gets full, it puts an **old, unused page** back on the bookshelf to make space.
 3. For reading pages in order, it grabs **16 pages (64 KB) at once** so the GPU does not have to keep waiting.
