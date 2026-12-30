@@ -1,129 +1,97 @@
-<div align="center">
-
 # uvm-sim
 
-**Linux Kernel VMA Page-Fault Driver & CUDA Unified Virtual Memory (UVM) Simulator**
-
-[![Language](https://shields.io)]()
-[![Kernel](https://shields.io)]()
-[![CUDA](https://shields.io)]()
-[![Architecture](https://shields.io)]()
-
-*Run **32 MB** GPU workloads inside **8 MB** VRAM without OOM crashes — featuring lazy kernel page faults, Clock eviction, 64 KB spatial prefetching, and zero-copy thrash pinning.*
-
-[Architecture](#architecture) • [How It Works](#how-it-works) • [Benchmarks](#benchmarks) • [Quick Start](#quick-start)
-
-</div>
+**How to run a 32 MB GPU task inside an 8 MB GPU memory without crashing.**
 
 ---
 
-## Key Highlights
+## The Problem (In Simple Words)
 
-| **4x VRAM Oversubscription** | **-25.3% Execution Time** | **-90% PCIe Migrations** |
-| :---: | :---: | :---: |
-| Streams **32 MB** through an **8 MB** VRAM budget with zero OOM errors using Clock eviction. | Batching **64 KB** (16 pages) per miss amortizes CUDA stream sync overhead. | Promotes thrashing pages to `cudaHostAllocMapped` zero-copy host memory. |
+Imagine you have a **small desk (8 MB GPU memory)**, and you need to read a **big 32 MB book (data)** kept on a **bookshelf (CPU RAM)**.
+
+If you try to put the whole 32 MB book onto the small 8 MB desk at once, everything falls off and the program crashes (**Out-Of-Memory error**).
+
+**`uvm-sim` solves this smartly:**
+1. It brings **only one small page (4 KB)** from the bookshelf to the desk right when the GPU asks for it.
+2. When the 8 MB desk gets full, it puts an **old, unused page** back on the bookshelf to make space.
+3. For reading pages in order, it grabs **16 pages (64 KB) at once** so the GPU does not have to keep waiting.
+4. If the CPU and GPU keep snatching the same page back and forth, it **locks that page in a shared spot (Zero-Copy)** so both can read it without moving it again.
 
 ---
 
-## Architecture
-
-`uvm-sim` splits responsibilities cleanly across **User Space**, the **Linux Kernel**, and **NVIDIA GPU Hardware**:
+## Picture: How Pages Move Between CPU and GPU
 
 ```mermaid
 flowchart LR
-    subgraph US["User Space (C11 Runtime)"]
-        direction TB
-        APP["Benchmark Workload<br/>(32 MB Virtual Region)"]
-        MGR["UVM Migration Engine<br/>• Software Page Table (uvm_pte_t)<br/>• Clock (Second-Chance) Eviction<br/>• 64 KB Spatial Prefetcher<br/>• CPU↔GPU Thrash Detector"]
-        APP --> MGR
-    end
+    CPU["📚 CPU RAM (32 MB)<br/>Big Bookshelf<br/>(Linux Kernel /dev/uvmsim)"]
+    MGR["🧠 UVM Manager (C)<br/>Moves 4 KB Pages<br/>& Frees Old Space"]
+    GPU["⚡ NVIDIA GPU (8 MB)<br/>Small Fast Desk<br/>(CUDA VRAM)"]
+    ZC["📌 Shared Zero-Copy Spot<br/>For Hot Pages Both Use"]
 
-    subgraph KS["Linux Kernel (/dev/uvmsim)"]
-        direction TB
-        VMA["Custom vm_ops.fault()<br/>• Lazy 4 KB alloc_page()<br/>• cmpxchg Race Protection<br/>• ktime_get_ns() Latency"]
-    end
-
-    subgraph HW["NVIDIA GPU (CUDA)"]
-        direction TB
-        VRAM["8 MB VRAM Pool<br/>(cudaMemcpyAsync)"]
-        ZC["Zero-Copy Pinned RAM<br/>(cudaHostAllocMapped)"]
-    end
-
-    MGR <-->|"mmap() & ioctl()"| VMA
-    MGR <-->|"H2D / D2H DMA"| VRAM
-    MGR -.->|"Thrash Promotion"| ZC
+    CPU <-->|"1. Bring Needed Page<br/>& Return Old Page"| MGR
+    MGR <-->|"2. Fast GPU Work"| GPU
+    MGR -.->|"3. Lock Bouncing Pages"| ZC
 ```
 
 ---
 
-## How It Works
+## Picture: What Happens When the GPU Needs a Page?
 
-### 1. Lazy Kernel Page Faults (`kmod/uvm_sim_kmd.c`)
-When userspace `mmap()`s `/dev/uvmsim`, **zero physical RAM** is allocated upfront. Touching any 4 KB page triggers `uvmsim_vma_fault()`, which allocates a physical page lazily via `alloc_page()`, guards against concurrent faults with `cmpxchg()`, and records nanosecond fault latency.
-
-### 2. On-Demand Migration & Clock Eviction (`user/uvm_runtime.c`)
-Each virtual page is tracked in a software page table (`uvm_pte_t`). On a GPU miss, the runtime migrates the 4 KB page over PCIe via `cudaMemcpyAsync`. When the 8 MB VRAM quota fills up, a **Clock (Second-Chance)** policy sweeps active frames, flushes dirty victims back to host RAM, and reclaims slots in `O(1)` amortized time.
-
-### 3. Thrashing Mitigation & Spatial Prefetching
 ```mermaid
 flowchart TD
-    REQ["GPU Accesses 4 KB Page"] --> HIT{"Resident in VRAM<br/>or Zero-Copy?"}
-    HIT -->|Yes| FAST["Fast Hit — Zero PCIe Traffic"]
-    HIT -->|No: Page Fault| THRASH{"CPU↔GPU Bounces >= 3?"}
-    THRASH -->|Yes: Thrashing| PIN["Lock in Zero-Copy Pinned RAM<br/>(Eliminates Future Copies)"]
-    THRASH -->|No| FULL{"8 MB VRAM Full?"}
-    FULL -->|Yes| EVICT["Clock Eviction: Write Dirty<br/>Victim Page Back to Host"]
-    FULL -->|No| DMA["Migrate Page Host -> GPU<br/>(cudaMemcpyAsync)"]
-    EVICT --> DMA
+    START["GPU asks for a 4 KB page"] --> CHECK{"Is it already on the<br/>8 MB GPU desk?"}
+    CHECK -->|Yes| FAST["✅ Use it right away!"]
+    CHECK -->|No| BOUNCE{"Did CPU & GPU fight over<br/>this page 3+ times?"}
+    BOUNCE -->|Yes| LOCK["📌 Lock in Zero-Copy memory<br/>(Stop moving it back and forth)"]
+    BOUNCE -->|No| FULL{"Is the 8 MB GPU desk full?"}
+    FULL -->|Yes| CLEAR["🧹 Send an old page back to CPU"]
+    FULL -->|No| COPY["🚚 Copy the 4 KB page to GPU"]
+    CLEAR --> COPY
 ```
 
 ---
 
-## Benchmarks
+## What We Tested (Real Results)
 
-Evaluated on **Ubuntu 26.04 LTS** (`Linux 7.0.0-48-generic`) with **CUDA 12.4** on NVIDIA GPU hardware:
+We tested 4 scenarios on a real **NVIDIA GPU** running **Ubuntu Linux**:
 
-| Workload Scenario | Kernel Faults | GPU / CPU Faults | H2D / D2H Copies | Zero-Copy Pages | Stall Time | Total Time |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. 32 MB Scan / 8 MB VRAM (4 KB Demand)** | 8,192 | 8,192 / 0 | 8,192 / 6,144 | 0 | 97.22 ms | **138.17 ms** |
-| **2. 32 MB Scan / 8 MB VRAM (64 KB Prefetch)** | 8,192 | 8,192 / 0 | 8,192 / 6,144 | 0 | 91.04 ms | **103.26 ms** |
-| **3A. CPU↔GPU Thrashing (Pinning OFF)** | 16 | 160 / 160 | 160 / 160 | 0 | 2.05 ms | **2.46 ms** |
-| **3B. CPU↔GPU Thrashing (Zero-Copy ON)** | 16 | 32 / 16 | **16 / 16** | **16** | **0.91 ms** | **1.56 ms** |
+| Test | What Happened | Copies Made | Time Taken |
+| :--- | :--- | :---: | :---: |
+| **1. One Page at a Time (4 KB)** | Moved 32 MB through 8 MB VRAM, 1 page per trip | 14,336 | **138.17 ms** |
+| **2. 16 Pages at a Time (64 KB)** | Grabbed 16 pages per trip (**25% faster**) | 14,336 | **103.26 ms** |
+| **3. CPU & GPU Fighting (OFF)** | Same 16 pages bounced back and forth 10 times | 320 | **2.46 ms** |
+| **4. CPU & GPU Fighting (Zero-Copy ON)** | Locked those 16 pages (**90% fewer copies**) | **32** | **1.56 ms** |
 
 ---
 
-## Quick Start
+## How to Run It Yourself
 
-### Prerequisites
+### 1. Install Tools (Ubuntu)
 ```bash
 sudo apt update
 sudo apt install -y build-essential linux-headers-$(uname -r) nvidia-cuda-toolkit
 ```
 
-### Build & Run One-Click Demo
+### 2. Download & Run
 ```bash
 git clone git@github.com:rupajietishere/uvm-page-fault-sim.git
 cd uvm-page-fault-sim
 ./run_demo.sh
 ```
-*`run_demo.sh` automatically compiles both the kernel module and CUDA binary, loads `uvm_sim_kmd.ko`, runs all 4 benchmarks, prints `dmesg` VMA lifecycle logs, and unloads the module on exit.*
 
 ---
 
-## Repository Layout
+## Folder Guide
 
 ```text
 uvm-page-fault-sim/
-├── Makefile              # Top-level build orchestrator (KMD + CUDA UMD)
-├── run_demo.sh           # Automated build, insmod, benchmark & rmmod script
+├── run_demo.sh           # One-click script to build and run everything
+├── Makefile              # Builds the Linux kernel driver and CUDA program
 ├── include/
-│   └── uvm_sim_abi.h     # Shared ABI contract (ioctl commands, page states, stats)
+│   └── uvm_sim_abi.h     # Shared rules between kernel and user program
 ├── kmod/
-│   ├── Makefile          # Linux Kbuild configuration
-│   └── uvm_sim_kmd.c     # /dev/uvmsim char device & custom vm_ops.fault handler
+│   └── uvm_sim_kmd.c     # Linux kernel driver (/dev/uvmsim) that catches page faults
 └── user/
-    ├── main.c            # Benchmark driver (oversubscribed scans & thrashing)
-    ├── uvm_runtime.h     # Software PTE definitions & migration APIs
-    ├── uvm_runtime.c     # Clock eviction, 64 KB prefetcher & thrash detector
-    └── gpu_kernels.cu    # CUDA streams, cudaMemcpyAsync & GPU compute kernel
+    ├── main.c            # Runs the 4 benchmark tests
+    ├── uvm_runtime.c     # Moves pages, clears full VRAM, and stops thrashing
+    └── gpu_kernels.cu    # Runs real CUDA code on the NVIDIA GPU
 ```
