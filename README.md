@@ -30,9 +30,10 @@ flowchart LR
     GPU["⚡ Tiny Fast Desk (8 MB)<br/>NVIDIA GPU<br/>Reads pages super fast"]
     ZC["📌 Shared Table (Zero-Copy)<br/>For hot pages both CPU & GPU<br/>need at the same time"]
 
-    CPU <-->|"1. Move pages"| MGR
-    MGR <-->|"2. Read on GPU"| GPU
-    MGR -.->|"3. Pin hot pages"| ZC
+    CPU -->|"1. Send needed page"| MGR
+    MGR -->|"2. Return old page"| CPU
+    MGR -->|"3. Load onto GPU"| GPU
+    MGR -.->|"4. Lock shared page"| ZC
 ```
 
 ---
