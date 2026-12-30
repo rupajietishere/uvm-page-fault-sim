@@ -21,34 +21,35 @@ If you try to put the whole 32 MB book onto the small 8 MB desk at once, everyth
 
 ---
 
-## Picture: How Pages Move Between CPU and GPU
+## Picture 1: How Pages Move Between CPU and GPU
 
 ```mermaid
 flowchart LR
-    CPU["📚 CPU RAM (32 MB)<br/>Big Bookshelf<br/>(Linux Kernel /dev/uvmsim)"]
-    MGR["🧠 UVM Manager (C)<br/>Moves 4 KB Pages<br/>& Frees Old Space"]
-    GPU["⚡ NVIDIA GPU (8 MB)<br/>Small Fast Desk<br/>(CUDA VRAM)"]
-    ZC["📌 Shared Zero-Copy Spot<br/>For Hot Pages Both Use"]
+    CPU["📚 Big Bookshelf (32 MB)<br/>CPU RAM<br/>Holds all the pages"]
+    MGR["🚦 Smart Helper (C Code)<br/>Brings needed pages<br/>& puts old ones back"]
+    GPU["⚡ Small Desk (8 MB)<br/>NVIDIA GPU<br/>Reads pages super fast"]
+    ZC["📌 Shared Table (Zero-Copy)<br/>For pages both CPU & GPU<br/>need at the same time"]
 
-    CPU <-->|"1. Bring Needed Page<br/>& Return Old Page"| MGR
-    MGR <-->|"2. Fast GPU Work"| GPU
-    MGR -.->|"3. Lock Bouncing Pages"| ZC
+    CPU <-->|"1. Pick 1 or 16 pages<br/>2. Return old pages"| MGR
+    MGR <-->|"3. Put on desk to read"| GPU
+    MGR -.->|"4. Pin fighting pages here"| ZC
 ```
 
 ---
 
-## Picture: What Happens When the GPU Needs a Page?
+## Picture 2: Step-by-Step Story When the GPU Wants a Page
 
 ```mermaid
 flowchart TD
-    START["GPU asks for a 4 KB page"] --> CHECK{"Is it already on the<br/>8 MB GPU desk?"}
-    CHECK -->|Yes| FAST["✅ Use it right away!"]
-    CHECK -->|No| BOUNCE{"Did CPU & GPU fight over<br/>this page 3+ times?"}
-    BOUNCE -->|Yes| LOCK["📌 Lock in Zero-Copy memory<br/>(Stop moving it back and forth)"]
-    BOUNCE -->|No| FULL{"Is the 8 MB GPU desk full?"}
-    FULL -->|Yes| CLEAR["🧹 Send an old page back to CPU"]
-    FULL -->|No| COPY["🚚 Copy the 4 KB page to GPU"]
+    START["🙋 GPU says: I need Page #5!"] --> CHECK{"Is Page #5 already<br/>on the 8 MB desk?"}
+    CHECK -->|Yes!| FAST["🎉 Yay! Read it right away!"]
+    CHECK -->|No, not here| BOUNCE{"Did CPU & GPU fight over<br/>Page #5 three times?"}
+    BOUNCE -->|Yes, stop fighting!| LOCK["📌 Glue Page #5 to the Shared Table<br/>(Both can read it without moving it!)"]
+    BOUNCE -->|No| FULL{"Is the 8 MB desk<br/>completely full?"}
+    FULL -->|Yes, no room!| CLEAR["🧹 Put an old unused page<br/>back on the bookshelf"]
+    FULL -->|No, plenty of room| COPY["🚚 Bring Page #5 from<br/>bookshelf to the desk"]
     CLEAR --> COPY
+    COPY --> FAST
 ```
 
 ---
