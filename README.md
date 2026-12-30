@@ -1,4 +1,4 @@
-# uvm-page-fault-sim: Linux Kernel VMA Fault Tracker & CUDA UVM Simulator
+# uvm-sim: CUDA UVM & Kernel Fault Simulator
 
 `uvm-page-fault-sim` is an end-to-end systems software prototype written in **C11**, **Linux Kernel C**, and **CUDA** that demonstrates how **Unified Virtual Memory (UVM)** handles GPU memory oversubscription, on-demand page migration, eviction, and thrashing.
 
