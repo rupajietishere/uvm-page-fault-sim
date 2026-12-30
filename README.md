@@ -1,121 +1,96 @@
 # uvm-sim: CUDA UVM & Kernel Fault Simulator
 
-`uvm-page-fault-sim` is an end-to-end systems software prototype written in **C11**, **Linux Kernel C**, and **CUDA** that demonstrates how **Unified Virtual Memory (UVM)** handles GPU memory oversubscription, on-demand page migration, eviction, and thrashing.
+`uvm-sim` is a lightweight Linux & CUDA systems project in **C** that shows how a GPU runs workloads **larger than its physical VRAM** without crashing.
 
-Imagine running a GPU workload that needs **32 MB** of data, but the GPU only has **8 MB** of available VRAM. Instead of crashing with an Out-Of-Memory (`OOM`) error, `uvm-page-fault-sim` intercepts virtual memory faults across the Linux kernel and userspace, migrates active 4 KB pages over PCIe on demand, evicts cold pages back to host RAM using a Clock (Second-Chance) algorithm, and pins thrashing pages into zero-copy host memory.
-
----
-
-## How It Works
-
-1. **Lazy Virtual Memory & Kernel Page Faults (`kmod/uvm_sim_kmd.c`):**
-   When userspace `mmap()`s `/dev/uvmsim`, zero physical RAM is allocated upfront. The moment a page is touched, the Linux kernel triggers our custom `vm_operations_struct.fault` handler (`uvmsim_vma_fault`), which lazily allocates a 4 KB page (`alloc_page`), guards against concurrent faults using `cmpxchg`, and records exact nanosecond fault latency via `ktime_get_ns()`.
-2. **Software Page Table & On-Demand Migration (`user/uvm_runtime.c`):**
-   Each 4 KB virtual page is tracked in a software page table (`uvm_pte_t`) with residency state (`UNMAPPED`, `HOST_RESIDENT`, `GPU_RESIDENT`, `PINNED_ZERO_COPY`), reference bits, dirty bits, and CPU↔GPU bounce counters. Missing pages are migrated asynchronously to GPU VRAM over CUDA streams (`cudaMemcpyAsync`).
-3. **VRAM Oversubscription & Clock Eviction:**
-   When the artificial VRAM quota fills up, a **Clock (Second-Chance)** eviction policy sweeps active VRAM frames—clearing reference bits on recently used pages and writing dirty victim pages back to host RAM (`Device-to-Host`) to free slots for incoming faults.
-4. **Spatial Prefetching (4 KB vs. 64 KB Batching):**
-   For sequential GPU scans, faulting in 16 contiguous pages (64 KB) per miss amortizes stream synchronization and launch overhead, cutting total execution time by **25.3%**.
-5. **Thrashing Detection & Zero-Copy Pinned Memory:**
-   When the CPU and GPU repeatedly fight over the same pages (ping-ponging back and forth), migrating pages across PCIe wastes bandwidth. Once a page crosses the bounce threshold, `uvm-page-fault-sim` promotes it to page-locked zero-copy host memory (`cudaHostAllocMapped`), letting both CPU and GPU access it directly over PCIe without further migrations.
+Normally, if a GPU has **8 MB** of VRAM and a program needs **32 MB** of data, it fails with an Out-Of-Memory (`OOM`) error. `uvm-sim` solves this by catching page faults on the fly, moving only the needed **4 KB** memory pages between CPU RAM and GPU VRAM, evicting old pages when VRAM fills up, and locking hot pages in zero-copy memory when CPU and GPU fight over the same data.
 
 ---
 
-## System Architecture
+## Visual Architecture (How Data Moves)
 
-```text
-1. User Workload          2. UVM Page Manager          3. Linux Kernel VMA          4. NVIDIA GPU (CUDA)
-───────────────────       ────────────────────         ─────────────────────        ────────────────────
-Sequential Scan /   ───▶  uvm_runtime.c          ───▶  /dev/uvmsim            ───▶  gpu_kernels.cu
-CPU↔GPU Thrash            - Software Page Table        - vm_ops.fault handler       - cudaMemcpyAsync
-                          - Clock LRU Eviction         - Lazy alloc_page()          - Zero-Copy Mapped
-                          - 64KB Prefetcher            - ktime_get_ns() stats       - Compute Kernel
-                          - Thrash -> Zero-Copy
+```mermaid
+flowchart LR
+    A["1. Workload<br/>(32 MB Data vs 8 MB VRAM)"] -->|Reads/Writes| B["2. UVM Manager (C)<br/>Page Table + Clock Eviction<br/>+ 64 KB Prefetcher"]
+    B -->|mmap / ioctl| C["3. Linux Kernel Module<br/>/dev/uvmsim<br/>vm_ops.fault()"]
+    B -->|cudaMemcpyAsync| D["4. NVIDIA GPU (CUDA)<br/>VRAM Pool +<br/>Zero-Copy Pinned RAM"]
+    D -.->|Evict Dirty Pages| B
 ```
 
 ---
 
-## Design Trade-Offs
+## How It Works (In 4 Simple Steps)
 
-| Decision | Benefit | Trade-Off |
-| :--- | :--- | :--- |
-| **Lazy Kernel `vm_ops.fault` Allocation** | Zero upfront physical RAM footprint; tracks exact kernel fault latency per page. | Incurs minor/major page fault overhead on first touch compared to pre-faulted buffers. |
-| **Clock (Second-Chance) Eviction** | `O(1)` amortized victim selection without maintaining heavy doubly-linked LRU lists on every hit. | Approximates true LRU; may take up to one full circular sweep when all reference bits are set. |
-| **64 KB Spatial Prefetching** | Cuts sequential scan runtime by **25.3%** by amortizing synchronization overhead. | Can cause memory bandwidth waste (prefetch pollution) on purely random-access workloads. |
-| **Thrash Promotion to `cudaHostAllocMapped`** | Eliminates **90%** of PCIe page migrations under heavy CPU↔GPU contention. | Pinned memory reduces pageable host RAM available to the OS; uncached PCIe reads have lower peak bandwidth than VRAM. |
+1. **Lazy Memory in Linux Kernel (`kmod/uvm_sim_kmd.c`):**
+   When the program maps `/dev/uvmsim`, the kernel allocates **zero physical RAM** upfront. The first time a 4 KB page is touched, our custom `vm_ops.fault` handler (`uvmsim_vma_fault`) catches the page fault, allocates a physical page on demand, and logs the exact nanosecond latency.
+2. **On-Demand GPU Migration (`user/uvm_runtime.c`):**
+   When the GPU needs a page that is currently in CPU RAM, `uvm-sim` copies that 4 KB page over PCIe using `cudaMemcpyAsync` and updates its software page table.
+3. **Smart Eviction & Prefetching:**
+   * **Clock (Second-Chance) Eviction:** When the 8 MB VRAM quota is full, `uvm-sim` finds an unused page, writes it back to CPU RAM if modified, and frees the slot.
+   * **64 KB Spatial Prefetching:** Instead of fetching 4 KB one page at a time during sequential scans, it fetches **16 pages (64 KB)** together—making execution **25.3% faster**.
+4. **Stopping CPU↔GPU Thrashing (Zero-Copy Pinning):**
+   If the CPU and GPU keep bouncing the same page back and forth, copying it repeatedly wastes PCIe bandwidth. After 3 bounces, `uvm-sim` locks that page in **Zero-Copy Pinned Host Memory (`cudaHostAllocMapped`)** so both CPU and GPU can access it directly without any more copies.
+
+```mermaid
+flowchart TD
+    F["GPU Needs 4 KB Page"] --> Q{"In VRAM or<br/>Zero-Copy?"}
+    Q -->|Yes| H["Fast Hit (No Copy)"]
+    Q -->|No: Page Fault| T{"Bounced >= 3 Times?"}
+    T -->|Yes: Thrashing!| P["Lock in Zero-Copy Pinned RAM<br/>(cudaHostAllocMapped)"]
+    T -->|No| V{"Is VRAM Full?"}
+    V -->|Yes| E["Clock Eviction: Write Dirty<br/>Victim Page Back to CPU"]
+    V -->|No| M["Copy Page CPU -> GPU<br/>(cudaMemcpyAsync)"]
+    E --> M
+```
 
 ---
 
-## Verified Benchmark Results (Ubuntu 26.04 LTS | Linux 7.0 | NVIDIA GPU)
+## Verified Benchmark Results (Linux 7.0 | NVIDIA GPU)
 
-We evaluated four scenarios on real NVIDIA GPU hardware to measure fault counts, PCIe page migrations, and stall latency:
-
-| Workload Scenario | Kernel VMA Faults | GPU / CPU Faults | H2D / D2H Migrations | Zero-Copy Pinned | Migration Stall | Total Time |
+| Test Scenario | Kernel Faults | GPU / CPU Faults | CPU↔GPU Copies | Zero-Copy Pinned | Stall Time | Total Time |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Oversubscribed VRAM (32MB/8MB) — 4KB Demand Paging** | 8,192 | 8,192 / 0 | 8,192 / 6,144 | 0 | 97.22 ms | **138.17 ms** |
-| **2. Oversubscribed VRAM (32MB/8MB) — 64KB Prefetching** | 8,192 | 8,192 / 0 | 8,192 / 6,144 | 0 | 91.04 ms | **103.26 ms** |
-| **3A. CPU↔GPU Thrashing Contention — Pinning OFF** | 16 | 160 / 160 | 160 / 160 | 0 | 2.05 ms | **2.46 ms** |
-| **3B. CPU↔GPU Thrashing Contention — Zero-Copy Pinning ON** | 16 | 32 / 16 | 16 / 16 | **16** | **0.91 ms** | **1.56 ms** |
+| **1. 32 MB Scan on 8 MB VRAM (4 KB Demand)** | 8,192 | 8,192 / 0 | 14,336 | 0 | 97.22 ms | **138.17 ms** |
+| **2. 32 MB Scan on 8 MB VRAM (64 KB Prefetch)** | 8,192 | 8,192 / 0 | 14,336 | 0 | 91.04 ms | **103.26 ms** |
+| **3A. CPU↔GPU Thrashing (Pinning OFF)** | 16 | 160 / 160 | 320 | 0 | 2.05 ms | **2.46 ms** |
+| **3B. CPU↔GPU Thrashing (Zero-Copy ON)** | 16 | 32 / 16 | **32** | **16** | **0.91 ms** | **1.56 ms** |
 
-### Key Takeaways
-* **4x VRAM Oversubscription Without OOM:** Streaming **32 MB** through an **8 MB** VRAM quota cleanly handles **8,192** kernel VMA major faults and **6,144** dirty writebacks.
-* **25.3% Faster Execution with Spatial Prefetching:** Batching 64 KB per fault reduces total workload runtime from **138.17 ms** down to **103.26 ms**.
-* **90% Fewer Migrations Under Thrashing:** Promoting 16 contended pages to zero-copy pinned memory drops total H2D/D2H migrations from **320** down to **32** and cuts migration stall time by **55.6%**.
-
----
-
-## Repository Structure
-
-```text
-uvm-page-fault-sim/
-├── Makefile                 # Builds both out-of-tree KMD (.ko) and CUDA userspace binary
-├── run_demo.sh              # One-click script: builds, loads .ko, runs benchmarks, unloads .ko
-├── include/
-│   └── uvm_sim_abi.h        # Shared ABI contract (ioctl commands, page states, telemetry structs)
-├── kmod/
-│   ├── Makefile             # Linux Kbuild configuration
-│   └── uvm_sim_kmd.c        # Character device (/dev/uvmsim) & custom vm_ops.fault handler
-└── user/
-    ├── main.c               # Benchmark runner (oversubscribed scans & thrashing workloads)
-    ├── uvm_runtime.h        # Software PTE metadata, Clock eviction & migration APIs
-    ├── uvm_runtime.c        # Page fault engine, Clock eviction, prefetcher & thrash detector
-    └── gpu_kernels.cu       # CUDA streams, cudaMemcpyAsync DMA & GPU compute kernels
-```
+### What These Numbers Show
+* **4x VRAM Oversubscription:** Runs a **32 MB** GPU workload inside an **8 MB** VRAM limit cleanly with zero OOM errors.
+* **25.3% Speedup:** 64 KB batch prefetching cuts runtime from **138.17 ms** to **103.26 ms**.
+* **90% Fewer PCIe Copies:** Zero-copy pinning cuts thrashing page migrations from **320** down to **32**.
 
 ---
 
-## Build & Run
+## Quick Start
 
-### 1. Prerequisites (Ubuntu 24.04 / 26.04 LTS)
+### 1. Install Dependencies (Ubuntu 24.04 / 26.04 LTS)
 ```bash
 sudo apt update
 sudo apt install -y build-essential linux-headers-$(uname -r) nvidia-cuda-toolkit
 ```
 
-### 2. Clone, Build & Run Automated Demo
+### 2. Build & Run
 ```bash
 git clone git@github.com:rupajietishere/uvm-page-fault-sim.git
 cd uvm-page-fault-sim
 ./run_demo.sh
 ```
 
-### 3. Sample Execution Output
-```text
-============================================================
- BENCHMARK: 3B. CPU<->GPU Thrashing Contention - Zero-Copy Pinning ON
-============================================================
- Dataset / VRAM Quota    : 4 MB / 2 MB
- Prefetch Batch Size     : 1 pages (4 KB)
- Thrashing Mitigation    : ENABLED (threshold=3)
-------------------------------------------------------------
- Kernel VMA Major Faults : 16 (last latency: 172 ns)
- GPU Page Faults         : 32
- CPU Page Faults         : 16
- Pages Migrated (H2D)    : 16
- Pages Evicted  (D2H)    : 16
- Zero-Copy Pinned Pages  : 16
- Migration Stall Time    : 0.91 ms
- Total Workload Time     : 1.56 ms
-============================================================
-```
+---
 
+## Project Files
+
+```text
+uvm-page-fault-sim/
+├── Makefile              # Builds kernel module (.ko) and CUDA benchmark binary
+├── run_demo.sh           # One-click script: builds, loads .ko, runs tests, unloads .ko
+├── include/
+│   └── uvm_sim_abi.h     # Shared structs & ioctl definitions (Kernel <-> User)
+├── kmod/
+│   ├── Makefile          # Linux kernel Kbuild file
+│   └── uvm_sim_kmd.c     # /dev/uvmsim char driver & custom vm_ops.fault handler
+└── user/
+    ├── main.c            # Runs oversubscribed scan & thrashing benchmarks
+    ├── uvm_runtime.h     # Software page table & migration APIs
+    ├── uvm_runtime.c     # Clock eviction, 64 KB prefetcher & thrash detector
+    └── gpu_kernels.cu    # CUDA streams, cudaMemcpyAsync & GPU compute kernel
+```
