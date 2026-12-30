@@ -1,6 +1,9 @@
 # uvm-page-fault-sim
 
-**How to run a 32 MB GPU task inside an 8 MB GPU memory without crashing.**
+**What does the name mean?**
+* **UVM (Unified Virtual Memory):** Lets the CPU and GPU share one memory space so data moves automatically when needed.
+* **Page Fault:** The signal triggered when the GPU looks for a 4 KB memory page that is not in its memory yet.
+* **Sim (Simulator):** A clean Linux kernel + CUDA prototype that simulates how real GPU drivers handle tight VRAM without crashing.
 
 ---
 
