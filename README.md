@@ -98,3 +98,9 @@ uvm-page-fault-sim/
     ├── uvm_runtime.c     # Moves pages, clears full VRAM, and stops thrashing
     └── gpu_kernels.cu    # Runs real CUDA code on the NVIDIA GPU
 ```
+
+---
+
+## License
+
+Licensed under the MIT License.
