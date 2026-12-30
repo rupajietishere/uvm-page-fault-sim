@@ -1,53 +1,53 @@
 # uvm-page-fault-sim
 
 **What does the name mean?**
-* **UVM (Unified Virtual Memory):** Lets the CPU and GPU share one memory space so data moves automatically when needed.
-* **Page Fault:** The signal triggered when the GPU looks for a 4 KB memory page that is not in its memory yet.
-* **Sim (Simulator):** A clean Linux kernel + CUDA prototype that simulates how real GPU drivers handle tight VRAM without crashing.
+* **UVM (Unified Virtual Memory):** One shared memory space for both the CPU and GPU so data moves automatically when needed.
+* **Page Fault:** A friendly tap on the shoulder telling our program, *"Hey, the GPU needs a 4 KB page that isn't on its desk yet!"*
+* **Sim (Simulator):** A clean Linux kernel and CUDA project that shows how real GPU drivers run big tasks inside small GPU memory without crashing.
 
 ---
 
-## The Problem (In Simple Words)
+## The Story (In Simple Words)
 
-Imagine you have a **small desk (8 MB GPU memory)**, and you need to read a **big 32 MB book (data)** kept on a **bookshelf (CPU RAM)**.
+Imagine you have a **tiny study desk (8 MB GPU memory)**, and you want to read a **giant 32 MB storybook (data)** kept on a **big bookshelf (CPU RAM)**.
 
-If you try to put the whole 32 MB book onto the small 8 MB desk at once, everything falls off and the program crashes (**Out-Of-Memory error**).
+If you dump the entire 32 MB book onto your tiny 8 MB desk all at once, everything spills onto the floor and the program crashes (**Out-Of-Memory error**).
 
-**`uvm-page-fault-sim` solves this smartly:**
-1. It brings **only one small page (4 KB)** from the bookshelf to the desk right when the GPU asks for it.
-2. When the 8 MB desk gets full, it puts an **old, unused page** back on the bookshelf to make space.
-3. For reading pages in order, it grabs **16 pages (64 KB) at once** so the GPU does not have to keep waiting.
-4. If the CPU and GPU keep snatching the same page back and forth, it **locks that page in a shared spot (Zero-Copy)** so both can read it without moving it again.
+**`uvm-page-fault-sim` acts like a smart study helper:**
+1. **Bring Only What You Need:** When the GPU asks for a page, the helper brings **just that 4 KB page** from the bookshelf to the desk.
+2. **Make Room When Full:** When the 8 MB desk is full, the helper checks which page hasn't been used in a while and puts it back on the bookshelf.
+3. **Grab a Bundle When Reading in Order:** If the GPU is reading pages one after another, the helper grabs **16 pages (64 KB) at once** so the GPU never sits around waiting.
+4. **Stop Fighting Over the Same Page:** If the CPU and GPU keep snatching the same page back and forth, the helper glues that page onto a **Shared Table (Zero-Copy)** where both can read it at the same time—no more carrying it back and forth!
 
 ---
 
-## Picture 1: How Pages Move Between CPU and GPU
+## Picture 1: How Pages Travel Between CPU and GPU
 
 ```mermaid
 flowchart LR
-    CPU["📚 Big Bookshelf (32 MB)<br/>CPU RAM<br/>Holds all the pages"]
-    MGR["🚦 Smart Helper (C Code)<br/>Brings needed pages<br/>& puts old ones back"]
-    GPU["⚡ Small Desk (8 MB)<br/>NVIDIA GPU<br/>Reads pages super fast"]
-    ZC["📌 Shared Table (Zero-Copy)<br/>For pages both CPU & GPU<br/>need at the same time"]
+    CPU["📚 Big Bookshelf (32 MB)<br/>CPU RAM<br/>Stores all the pages safely"]
+    MGR["🚦 Smart Helper (C Code)<br/>Fetches needed pages<br/>& clears old space"]
+    GPU["⚡ Tiny Fast Desk (8 MB)<br/>NVIDIA GPU<br/>Reads pages super fast"]
+    ZC["📌 Shared Table (Zero-Copy)<br/>For hot pages both CPU & GPU<br/>need at the same time"]
 
-    CPU <-->|"1. Pick 1 or 16 pages<br/>2. Return old pages"| MGR
-    MGR <-->|"3. Put on desk to read"| GPU
-    MGR -.->|"4. Pin fighting pages here"| ZC
+    CPU <-->|"1. Bring 1 or 16 pages<br/>2. Return old pages"| MGR
+    MGR <-->|"3. Place on desk to read"| GPU
+    MGR -.->|"4. Lock fighting pages here"| ZC
 ```
 
 ---
 
-## Picture 2: Step-by-Step Story When the GPU Wants a Page
+## Picture 2: Step-by-Step When the GPU Asks for a Page
 
 ```mermaid
 flowchart TD
     START["🙋 GPU says: I need Page #5!"] --> CHECK{"Is Page #5 already<br/>on the 8 MB desk?"}
-    CHECK -->|Yes!| FAST["🎉 Yay! Read it right away!"]
+    CHECK -->|Yes!| FAST["🎉 Read it right away! (Zero wait)"]
     CHECK -->|No, not here| BOUNCE{"Did CPU & GPU fight over<br/>Page #5 three times?"}
-    BOUNCE -->|Yes, stop fighting!| LOCK["📌 Glue Page #5 to the Shared Table<br/>(Both can read it without moving it!)"]
+    BOUNCE -->|Yes, stop fighting!| LOCK["📌 Pin Page #5 to the Shared Table<br/>(Both read it without moving it!)"]
     BOUNCE -->|No| FULL{"Is the 8 MB desk<br/>completely full?"}
     FULL -->|Yes, no room!| CLEAR["🧹 Put an old unused page<br/>back on the bookshelf"]
-    FULL -->|No, plenty of room| COPY["🚚 Bring Page #5 from<br/>bookshelf to the desk"]
+    FULL -->|No, plenty of room| COPY["🚚 Copy Page #5 from<br/>bookshelf to the desk"]
     CLEAR --> COPY
     COPY --> FAST
 ```
@@ -56,18 +56,18 @@ flowchart TD
 
 ## What We Tested (Real Results)
 
-We tested 4 scenarios on a real **NVIDIA GPU** running **Ubuntu Linux**:
+We ran 4 real tests on an **NVIDIA GPU** under **Ubuntu Linux** to see how much faster and smarter our helper is:
 
-| Test | What Happened | Copies Made | Time Taken |
+| Test Scenario | What Happened | Page Copies | Time Taken |
 | :--- | :--- | :---: | :---: |
-| **1. One Page at a Time (4 KB)** | Moved 32 MB through 8 MB VRAM, 1 page per trip | 14,336 | **138.17 ms** |
-| **2. 16 Pages at a Time (64 KB)** | Grabbed 16 pages per trip (**25% faster**) | 14,336 | **103.26 ms** |
-| **3. CPU & GPU Fighting (OFF)** | Same 16 pages bounced back and forth 10 times | 320 | **2.46 ms** |
-| **4. CPU & GPU Fighting (Zero-Copy ON)** | Locked those 16 pages (**90% fewer copies**) | **32** | **1.56 ms** |
+| **1. One Page at a Time (4 KB)** | Read 32 MB on an 8 MB desk, carrying 1 page per trip | 14,336 | **138.17 ms** |
+| **2. Bundle of 16 Pages (64 KB)** | Grabbed 16 pages per trip (**25% faster!**) | 14,336 | **103.26 ms** |
+| **3. CPU & GPU Fighting (OFF)** | Both kept snatching the same 16 pages back and forth | 320 | **2.46 ms** |
+| **4. CPU & GPU Fighting (Zero-Copy ON)** | Locked those 16 pages on the Shared Table (**90% fewer copies!**) | **32** | **1.56 ms** |
 
 ---
 
-## How to Run It Yourself
+## Run It on Your Machine
 
 ### 1. Install Tools (Ubuntu)
 ```bash
@@ -75,7 +75,7 @@ sudo apt update
 sudo apt install -y build-essential linux-headers-$(uname -r) nvidia-cuda-toolkit
 ```
 
-### 2. Download & Run
+### 2. Clone & Run the One-Click Demo
 ```bash
 git clone git@github.com:rupajietishere/uvm-page-fault-sim.git
 cd uvm-page-fault-sim
@@ -84,20 +84,20 @@ cd uvm-page-fault-sim
 
 ---
 
-## Folder Guide
+## What Each File Does
 
 ```text
 uvm-page-fault-sim/
-├── run_demo.sh           # One-click script to build and run everything
-├── Makefile              # Builds the Linux kernel driver and CUDA program
+├── run_demo.sh           # One-click script to build, run tests, and clean up
+├── Makefile              # Builds both the Linux kernel driver and CUDA program
 ├── include/
-│   └── uvm_sim_abi.h     # Shared rules between kernel and user program
+│   └── uvm_sim_abi.h     # Shared rules connecting the kernel driver and user app
 ├── kmod/
 │   └── uvm_sim_kmd.c     # Linux kernel driver (/dev/uvmsim) that catches page faults
 └── user/
     ├── main.c            # Runs the 4 benchmark tests
-    ├── uvm_runtime.c     # Moves pages, clears full VRAM, and stops thrashing
-    └── gpu_kernels.cu    # Runs real CUDA code on the NVIDIA GPU
+    ├── uvm_runtime.c     # Smart helper: moves pages, frees VRAM, and stops fighting
+    └── gpu_kernels.cu    # Runs real CUDA compute work on the NVIDIA GPU
 ```
 
 ---
