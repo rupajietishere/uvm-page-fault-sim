@@ -119,5 +119,3 @@ cd uvm-page-fault-sim
 ============================================================
 ```
 
-## License
-MIT License — Built as an independent systems programming portfolio project.
